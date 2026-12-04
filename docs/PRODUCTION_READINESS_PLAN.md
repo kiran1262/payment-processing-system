@@ -2,7 +2,7 @@
 
 **Project:** Payment Processing System  
 **Tracking PR:** [#2 — production-readiness roadmap](https://github.com/kiran1262/payment-processing-system/pull/2)  
-**Status:** Phases 0 and 1 are implemented and merged in PRs #3 and #4. Phase 2 application implementation and automated CI verification are complete in draft PR #5; deployment-specific proxy/scheduler activation and target-environment benchmarking remain. Phases 3–6 remain planned. The Phase 2 master review and implementation record is `docs/phase-2/PHASE_2_REVIEW_AND_IMPLEMENTATION.md`. This plan tracks production-readiness work, not a claim that the demo is production-ready.  
+**Status:** Phases 0 and 1 are implemented and merged in PRs #3 and #4. Phase 2 application implementation and automated CI verification are complete in draft PR #5; deployment-specific proxy/scheduler activation and target-environment benchmarking remain. Phase 3 (audit logging) is implemented in this branch (record: `docs/phase-3/PHASE_3_AUDIT_LOGGING.md`); Phases 4–6 remain planned. The Phase 2 master review and implementation record is `docs/phase-2/PHASE_2_REVIEW_AND_IMPLEMENTATION.md`. This plan tracks production-readiness work, not a claim that the demo is production-ready.  
 **Rule:** Work on one item at a time. Do not combine unrelated security, schema, and payment-accounting changes into one large patch.
 
 This application is currently an educational payment simulation. Do not expose it publicly or use it to process real money until the required controls have been implemented, tested, and independently reviewed.
@@ -14,7 +14,7 @@ This application is currently an educational payment simulation. Do not expose i
 | 0. Alembic migration foundation | **Implemented** | PR #3 is merged. Alembic owns schema changes; startup does not call `create_all`. Migration tests cover fresh upgrade, existing-row preservation, and metadata drift. |
 | 1. Authentication, authorization, tenant isolation | **Complete — PR #4 merged** | Registration/login/logout, 12-hour revocable bearer sessions, owner/member roles, tenant-scoped payment operations and idempotency, migration 0002, SQLite FK enforcement, local legacy-owner bootstrap, owner-aware refund controls, dynamic profile identity, and regression tests are implemented. Browser E2E coverage remains outstanding. |
 | 2. Rate limiting and abuse controls | **Implementation + CI verified — PR #5 draft** | Shared atomic SQLite/PostgreSQL fixed-window limits, IP/network/account login controls, bounded cleanup command and scheduler templates, trusted-proxy allowlist support, and regression tests. PostgreSQL 16 multi-process CI passed. Deployment-specific proxy/scheduler activation, target-database benchmark, policy tuning, and monitoring remain operational gates. See the Phase 2 master record. |
-| 3. Audit logging | **Not started** | Append-only, transactionally consistent business audit events. |
+| 3. Audit logging | **Implemented — pending review** | Migration 0004, append-only `audit_events` (ORM guard plus SQLite/PostgreSQL triggers), same-transaction events for payment/refund/member/session changes, denied/failed login and 401/403 events, request-ID middleware, owner-only paginated read and capped export, tests including rollback and secret-leak checks. PostgreSQL trigger test runs only in CI. Not enforced: protection from a database superuser, hash-chaining, retention automation, external write-once shipping (recommendations in the Phase 3 record). |
 | 4. Ledger and reconciliation | **Not started** | Immutable balanced double-entry postings and provider reconciliation. |
 | 5. Provider integration and webhook verification | **Not started** | Provider selection, signature/replay verification, durable event deduplication. |
 | 6. PostgreSQL concurrency and failure-injection tests | **Not started** | Real PostgreSQL integration tests, concurrent operations, rollback and duplicate-event tests. |
@@ -211,7 +211,7 @@ The current project remains a simulation until a real provider integration and i
 - [x] 0. Alembic migration foundation
 - [x] 1. Authentication, authorization, and tenant isolation
 - [x] 2. API rate limiting implementation and automated CI verification (PR #5 draft; deployment activation remains)
-- [ ] 3. Audit logging
+- [x] 3. Audit logging implementation and tests (pending review; production tamper-resistance and retention remain recommendations)
 - [ ] 4. Ledger and reconciliation
 - [ ] 5. Provider integration and webhook verification
 - [ ] 6. PostgreSQL concurrency and failure-injection tests

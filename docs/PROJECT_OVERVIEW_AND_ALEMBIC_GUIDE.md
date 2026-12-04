@@ -442,7 +442,7 @@ The CI run associated with the reviewed PR #3 commit reported **17 tests passed*
 | Authorization | Implemented in PR #4 | Owner/member roles; owner-only refunds and member management |
 | Tenant isolation | Implemented in PR #4 | Tenant ownership is derived from the authenticated user; payment reads, writes, dashboard aggregates, and idempotency are tenant-scoped |
 | Rate limiting | Not implemented | Publicly reachable endpoints could be abused |
-| Audit trail | Not implemented | There is no durable business record of who performed sensitive actions |
+| Audit trail | Implemented in Phase 3 | Append-only, same-transaction audit events with owner-only read/export; see docs/phase-3/PHASE_3_AUDIT_LOGGING.md for what is enforced versus recommended |
 | Accounting ledger | Not implemented | A payment status row is not a full accounting system |
 | Webhook verification | Not implemented | There are no provider callbacks or signature checks |
 | Production database testing | Not implemented | Current tests use SQLite, not PostgreSQL |
@@ -454,7 +454,7 @@ The dashboard includes a decorative activity chart in the HTML/SVG. It is not cu
 
 ### Important backend/security note
 
-The API now has application-level authentication, owner/member authorization, and tenant isolation (PR #4). This is a learning-demo implementation, not a production identity/session architecture: bearer tokens are stored in browser sessionStorage and remain exposed to XSS/browser compromise. Rate limiting, durable audit logging, a double-entry ledger, provider integration, signed webhooks, PostgreSQL concurrency verification, production secrets/TLS, and independent security review remain outstanding. Do not expose it publicly or use real customer/payment data.
+The API now has application-level authentication, owner/member authorization, and tenant isolation (PR #4). This is a learning-demo implementation, not a production identity/session architecture: bearer tokens are stored in browser sessionStorage and remain exposed to XSS/browser compromise. A double-entry ledger, provider integration, signed webhooks, PostgreSQL concurrency verification, production secrets/TLS, and independent security review remain outstanding. Do not expose it publicly or use real customer/payment data.
 
 See docs/PRODUCTION_READINESS_PLAN.md for the ordered work needed before considering a real deployment.
 
@@ -467,7 +467,7 @@ The project has progressed beyond PR #3:
 1. **Phase 0 — Alembic migration foundation:** completed and merged in PR #3.
 2. **Phase 1 — Authentication, authorization, and tenant isolation:** implemented in PR #4; final review and browser-level verification remain before merge.
 3. **Phase 2 — Rate limiting:** not started; requires shared-store limits and 429/Retry-After behavior.
-4. **Phase 3 — Audit logging:** not started; requires append-only, transactionally consistent business events.
+4. **Phase 3 — Audit logging:** implemented (migration 0004); pending review. See docs/phase-3/PHASE_3_AUDIT_LOGGING.md.
 5. **Phase 4 — Ledger and reconciliation:** not started; requires immutable balanced double-entry postings and reconciliation.
 6. **Phase 5 — Provider integration and webhook verification:** not started; depends on provider selection and official signature/replay rules.
 7. **Phase 6 — PostgreSQL concurrency and failure-injection tests:** not started; validate multi-worker behavior, concurrent refunds/idempotency, duplicate webhooks, and rollback behavior.
