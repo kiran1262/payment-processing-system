@@ -13,7 +13,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Res
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -196,8 +196,10 @@ def logout(
         AuthSession.token_hash == token_digest(credentials.credentials),
         AuthSession.user_id == user.id,
     ))
-    if session and session.revoked_at is None:
-        session.revoked_at = datetime.now(timezone.utc)
+    # Conditional update: of two concurrent logouts only the one that revokes the session is audited.
+    if session and session.revoked_at is None and db.execute(update(AuthSession).where(
+            AuthSession.id == session.id, AuthSession.revoked_at.is_(None)
+    ).values(revoked_at=datetime.now(timezone.utc))).rowcount:
         record_event(db, action="auth.logout", tenant_id=user.tenant_id, actor_user_id=user.id,
                      target_type="user", target_id=str(user.id))
         db.commit()
