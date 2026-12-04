@@ -77,7 +77,54 @@ class AuditEvent(Base):
     details: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
 
 
+class LedgerAccount(Base):
+    __tablename__ = "ledger_accounts"
+    __table_args__ = (UniqueConstraint("tenant_id", "code", "currency", name="uq_ledger_accounts_tenant_code_currency"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id", ondelete="RESTRICT"), nullable=False)
+    code: Mapped[str] = mapped_column(String(32), nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+
+
+class JournalEntry(Base):
+    """One balanced posting for one business event; corrected only by a reversing entry."""
+    __tablename__ = "journal_entries"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "source_type", "source_id", "event", name="uq_journal_entries_source_event"),
+        UniqueConstraint("reverses_entry_id", name="uq_journal_entries_reverses_entry_id"),
+        CheckConstraint("origin IN ('live', 'backfill')", name="ck_journal_entries_origin"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id", ondelete="RESTRICT"), nullable=False, index=True)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    source_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    event: Mapped[str] = mapped_column(String(32), nullable=False)
+    origin: Mapped[str] = mapped_column(String(16), nullable=False, default="live")
+    reverses_entry_id: Mapped[int | None] = mapped_column(ForeignKey("journal_entries.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class JournalLine(Base):
+    __tablename__ = "journal_lines"
+    __table_args__ = (
+        CheckConstraint("debit_paise >= 0 AND credit_paise >= 0 AND (debit_paise > 0) <> (credit_paise > 0)",
+                        name="ck_journal_lines_one_positive_side"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    entry_id: Mapped[int] = mapped_column(ForeignKey("journal_entries.id", ondelete="RESTRICT"), nullable=False, index=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("ledger_accounts.id", ondelete="RESTRICT"), nullable=False, index=True)
+    debit_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    credit_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 @event.listens_for(AuditEvent, "before_update")
 @event.listens_for(AuditEvent, "before_delete")
-def _reject_audit_mutation(*_):
-    raise RuntimeError("audit_events is append-only")
+@event.listens_for(LedgerAccount, "before_update")
+@event.listens_for(LedgerAccount, "before_delete")
+@event.listens_for(JournalEntry, "before_update")
+@event.listens_for(JournalEntry, "before_delete")
+@event.listens_for(JournalLine, "before_update")
+@event.listens_for(JournalLine, "before_delete")
+def _reject_append_only_mutation(mapper, *_):
+    raise RuntimeError(f"{mapper.local_table.name} is append-only")

@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from .audit import record_event, record_rejection
 from .database import get_db
+from .ledger import open_tenant_accounts
 from .models import AuthSession, Tenant, User, utcnow
 
 SESSION_LIFETIME = timedelta(hours=12)
@@ -44,6 +45,7 @@ def create_tenant_owner(db: Session, tenant_name: str, full_name: str, email: st
     tenant = Tenant(name=tenant_name.strip())
     db.add(tenant)
     db.flush()
+    open_tenant_accounts(db, tenant.id)
     user = User(tenant_id=tenant.id, full_name=full_name.strip(), email=email.lower(),
                 password_hash=hash_password(password), role="owner")
     db.add(user)

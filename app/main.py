@@ -24,6 +24,7 @@ from .audit import REQUEST_ID_HEADER, record_event, record_rejection, request_id
 from .database import get_db
 from .models import AuditEvent, AuthSession, Payment, Tenant, User
 from .schemas import LoginRequest, MemberCreate, PaymentCreate, RegisterRequest
+from .ledger import LedgerError, account_balances, list_entries, reconcile
 from .services import IdempotencyConflictError, create_payment, dashboard_stats, refund_payment
 from .rate_limit import enforce_rate_limit, login_network_identity, rate_limit_ip, rate_limit_user
 from .proxy import resolve_forwarded_client_ip, resolve_vercel_client_ip
@@ -278,10 +279,46 @@ def refund(
             tenant_id=owner.tenant_id, actor_user_id=owner.id, target_type="payment", target_id=payment_id,
             metadata={"reason": "not_refundable"})
         raise HTTPException(409, detail=str(exc)) from exc
-    except SQLAlchemyError as exc:
+    except (SQLAlchemyError, LedgerError) as exc:
         db.rollback()
         logger.exception("Database error while refunding payment %s", payment_id)
         raise HTTPException(500, detail="Refund could not be processed.") from exc
+
+
+@app.get("/api/ledger/accounts")
+def ledger_accounts(
+    owner: User = Depends(require_owner),
+    db: Session = Depends(get_db),
+    _rate_limit: None = Depends(rate_limit_user("read")),
+):
+    return {"items": account_balances(db, owner.tenant_id)}
+
+
+@app.get("/api/ledger/entries")
+def ledger_entries(
+    limit: int = Query(default=50, ge=1, le=200),
+    before_id: int | None = Query(default=None, ge=1),
+    source_id: str | None = Query(default=None, max_length=64),
+    owner: User = Depends(require_owner),
+    db: Session = Depends(get_db),
+    _rate_limit: None = Depends(rate_limit_user("read")),
+):
+    items, next_before_id = list_entries(db, owner.tenant_id, limit, before_id, source_id)
+    return {"items": items, "next_before_id": next_before_id}
+
+
+@app.get("/api/ledger/reconciliation")
+def ledger_reconciliation(
+    owner: User = Depends(require_owner),
+    db: Session = Depends(get_db),
+    _rate_limit: None = Depends(rate_limit_user("ledger_reconcile")),
+):
+    report = reconcile(db, owner.tenant_id)
+    record_event(db, action="ledger.reconcile", tenant_id=owner.tenant_id, actor_user_id=owner.id,
+                 metadata={"status": report["status"], "mismatches": len(report["mismatches"]),
+                           "truncated": report["truncated"]})
+    db.commit()
+    return report
 
 
 def _audit_filters(owner: User, action, target_type, target_id, outcome, since, until):

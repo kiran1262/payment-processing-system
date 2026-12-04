@@ -5,6 +5,7 @@ from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from .audit import record_event
+from .ledger import post_capture, post_refund
 from .models import Payment
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,8 @@ def create_payment(db: Session, payload, idempotency_key: str | None, tenant_id:
         status="declined" if amount_paise % 100 == 99 else "succeeded",
         description=payload.description, idempotency_key=idempotency_key)
     db.add(payment)
+    if payment.status == "succeeded":
+        post_capture(db, payment)
     record_event(db, action="payment.create", tenant_id=tenant_id, actor_user_id=actor_user_id,
                  target_type="payment", target_id=payment.payment_id,
                  metadata={"amount_paise": amount_paise, "currency": payment.currency,
@@ -67,6 +70,7 @@ def refund_payment(db: Session, payment: Payment, tenant_id: int, actor_user_id:
         if payment.status == "refunded" and payment.tenant_id == tenant_id:
             return payment
         raise ValueError("Only successful payments can be refunded")
+    post_refund(db, payment)
     record_event(db, action="payment.refund", tenant_id=tenant_id, actor_user_id=actor_user_id,
                  target_type="payment", target_id=payment.payment_id,
                  metadata={"amount_paise": payment.amount_paise, "currency": payment.currency})
