@@ -469,7 +469,7 @@ The project has progressed beyond PR #3:
 3. **Phase 2 — Rate limiting:** not started; requires shared-store limits and 429/Retry-After behavior.
 4. **Phase 3 — Audit logging:** implemented (migration 0004); pending review. See docs/phase-3/PHASE_3_AUDIT_LOGGING.md.
 5. **Phase 4 — Ledger and reconciliation:** implemented (migration 0005); pending review. See docs/phase-4/PHASE_4_LEDGER_RECONCILIATION.md.
-6. **Phase 5 — Provider integration and webhook verification:** not started; depends on provider selection and official signature/replay rules.
+6. **Phase 5 — Provider integration and webhook verification:** implemented against a local mock provider only (migration 0006); pending review. No real provider is chosen or integrated. See docs/phase-5/PHASE_5_PROVIDER_WEBHOOKS.md.
 7. **Phase 6 — PostgreSQL concurrency and failure-injection tests:** not started; validate multi-worker behavior, concurrent refunds/idempotency, duplicate webhooks, and rollback behavior.
 
 A separate deployment gate remains after these phases: secrets management, TLS, monitoring/alerting, backup/restore, deployment/rollback procedures, compliance review, and independent security review.
