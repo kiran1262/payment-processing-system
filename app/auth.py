@@ -2,11 +2,12 @@ from datetime import datetime, timedelta, timezone
 from hashlib import pbkdf2_hmac, sha256
 import hmac
 import secrets
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from .audit import record_event, record_rejection
 from .database import get_db
 from .models import AuthSession, Tenant, User, utcnow
 
@@ -46,6 +47,9 @@ def create_tenant_owner(db: Session, tenant_name: str, full_name: str, email: st
     user = User(tenant_id=tenant.id, full_name=full_name.strip(), email=email.lower(),
                 password_hash=hash_password(password), role="owner")
     db.add(user)
+    db.flush()
+    record_event(db, action="tenant.register", tenant_id=tenant.id, actor_user_id=user.id,
+                 target_type="tenant", target_id=str(tenant.id))
     db.commit()
     db.refresh(user)
     db.refresh(tenant)
@@ -86,20 +90,29 @@ def bootstrap_legacy_owner(db: Session, full_name: str, email: str, password: st
 def _utc(value: datetime):
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
 
-def get_current_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+def get_current_user(request: Request,
+                     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
                      db: Session = Depends(get_db)) -> User:
     unauthorized = HTTPException(401, "Invalid or expired session", headers={"WWW-Authenticate": "Bearer"})
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise unauthorized
     session = db.scalar(select(AuthSession).where(AuthSession.token_hash == token_digest(credentials.credentials)))
-    if session is None or session.revoked_at is not None or _utc(session.expires_at) <= utcnow():
-        raise unauthorized
-    user = db.get(User, session.user_id)
-    if user is None or not user.is_active:
+    user = None if session is None else db.get(User, session.user_id)
+    if (session is None or session.revoked_at is not None or _utc(session.expires_at) <= utcnow()
+            or user is None or not user.is_active):
+        peer = request.client.host if request.client else ""
+        record_rejection(
+            db, throttle_identity=f"ip:{peer}", action="auth.session", outcome="denied", tenant_id=None,
+            metadata={"method": request.method, "path": request.url.path, "status": 401})
         raise unauthorized
     return user
 
-def require_owner(user: User = Depends(get_current_user)) -> User:
+def require_owner(request: Request, user: User = Depends(get_current_user),
+                  db: Session = Depends(get_db)) -> User:
     if user.role != "owner":
+        record_rejection(
+            db, throttle_identity=f"user:{user.id}", action="authorization.owner_required", outcome="denied",
+            tenant_id=user.tenant_id, actor_user_id=user.id,
+            metadata={"method": request.method, "path": request.url.path, "status": 403})
         raise HTTPException(403, "Owner permission required")
     return user

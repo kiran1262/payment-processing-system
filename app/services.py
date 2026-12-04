@@ -4,6 +4,7 @@ from uuid import uuid4
 from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from .audit import record_event
 from .models import Payment
 
 logger = logging.getLogger(__name__)
@@ -20,7 +21,7 @@ def _matches_request(payment: Payment, payload) -> bool:
             and payment.method == payload.method
             and payment.description == payload.description)
 
-def create_payment(db: Session, payload, idempotency_key: str | None, tenant_id: int):
+def create_payment(db: Session, payload, idempotency_key: str | None, tenant_id: int, actor_user_id: int):
     if idempotency_key:
         existing = db.scalar(select(Payment).where(
             Payment.tenant_id == tenant_id, Payment.idempotency_key == idempotency_key))
@@ -36,6 +37,10 @@ def create_payment(db: Session, payload, idempotency_key: str | None, tenant_id:
         status="declined" if amount_paise % 100 == 99 else "succeeded",
         description=payload.description, idempotency_key=idempotency_key)
     db.add(payment)
+    record_event(db, action="payment.create", tenant_id=tenant_id, actor_user_id=actor_user_id,
+                 target_type="payment", target_id=payment.payment_id,
+                 metadata={"amount_paise": amount_paise, "currency": payment.currency,
+                           "method": payment.method, "status": payment.status})
     try:
         db.commit()
     except IntegrityError:
@@ -52,7 +57,7 @@ def create_payment(db: Session, payload, idempotency_key: str | None, tenant_id:
     db.refresh(payment)
     return payment, False
 
-def refund_payment(db: Session, payment: Payment, tenant_id: int):
+def refund_payment(db: Session, payment: Payment, tenant_id: int, actor_user_id: int):
     result = db.execute(update(Payment).where(
         Payment.id == payment.id, Payment.tenant_id == tenant_id, Payment.status == "succeeded"
     ).values(status="refunded", refunded_at=datetime.now(timezone.utc)))
@@ -62,6 +67,9 @@ def refund_payment(db: Session, payment: Payment, tenant_id: int):
         if payment.status == "refunded" and payment.tenant_id == tenant_id:
             return payment
         raise ValueError("Only successful payments can be refunded")
+    record_event(db, action="payment.refund", tenant_id=tenant_id, actor_user_id=actor_user_id,
+                 target_type="payment", target_id=payment.payment_id,
+                 metadata={"amount_paise": payment.amount_paise, "currency": payment.currency})
     db.commit()
     db.refresh(payment)
     return payment

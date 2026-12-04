@@ -1,11 +1,15 @@
+import csv
+import io
+import json
 import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
 from hashlib import sha256
+from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select, text
@@ -16,8 +20,9 @@ from .auth import (
     bearer_scheme, create_tenant_owner, get_current_user, hash_password,
     issue_session, require_owner, token_digest, verify_password,
 )
+from .audit import REQUEST_ID_HEADER, record_event, record_rejection, request_id_var, resolve_request_id
 from .database import get_db
-from .models import AuthSession, Payment, Tenant, User
+from .models import AuditEvent, AuthSession, Payment, Tenant, User
 from .schemas import LoginRequest, MemberCreate, PaymentCreate, RegisterRequest
 from .services import IdempotencyConflictError, create_payment, dashboard_stats, refund_payment
 from .rate_limit import enforce_rate_limit, login_network_identity, rate_limit_ip, rate_limit_user
@@ -25,9 +30,25 @@ from .proxy import resolve_forwarded_client_ip, resolve_vercel_client_ip
 from .config import TRUSTED_PROXY_NETWORKS
 
 logger = logging.getLogger(__name__)
+AUDIT_EXPORT_MAX_ROWS = 5000
+AUDIT_EXPORT_COLUMNS = ("id", "created_at", "tenant_id", "actor_user_id", "action", "target_type",
+                        "target_id", "outcome", "request_id", "metadata")
 BASE = Path(__file__).resolve().parent.parent
 app = FastAPI(title="Payment Processing System", version="1.2.0")
 app.mount("/static", StaticFiles(directory=BASE / "frontend"), name="static")
+
+
+@app.middleware("http")
+async def request_id_middleware(request, call_next):
+    """Bind a validated request ID to audit events and echo it on the response."""
+    request_id = resolve_request_id(request.headers.get(REQUEST_ID_HEADER))
+    token = request_id_var.set(request_id)
+    try:
+        response = await call_next(request)
+    finally:
+        request_id_var.reset(token)
+    response.headers[REQUEST_ID_HEADER] = request_id
+    return response
 
 
 @app.middleware("http")
@@ -111,7 +132,14 @@ def login(
     enforce_rate_limit(db, "login_account", f"email:{normalized_email}")
     user = db.scalar(select(User).where(User.email == normalized_email))
     if user is None or not user.is_active or not verify_password(payload.password, user.password_hash):
+        record_rejection(
+            db, throttle_identity=f"ip:{peer_host}", action="auth.login", outcome="failed",
+            tenant_id=user.tenant_id if user else None, actor_user_id=user.id if user else None,
+            target_type="user" if user else None, target_id=str(user.id) if user else None,
+            metadata={"reason": "invalid_credentials"})
         raise HTTPException(401, "Invalid email or password", headers={"WWW-Authenticate": "Bearer"})
+    record_event(db, action="auth.login", tenant_id=user.tenant_id, actor_user_id=user.id,
+                 target_type="user", target_id=str(user.id))
     token, expires_at = issue_session(db, user)
     return {
         "access_token": token, "token_type": "bearer", "expires_at": expires_at.isoformat(),
@@ -140,6 +168,8 @@ def logout(
     ))
     if session and session.revoked_at is None:
         session.revoked_at = datetime.now(timezone.utc)
+        record_event(db, action="auth.logout", tenant_id=user.tenant_id, actor_user_id=user.id,
+                     target_type="user", target_id=str(user.id))
         db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -158,6 +188,9 @@ def create_member(
     )
     db.add(member)
     try:
+        db.flush()
+        record_event(db, action="member.create", tenant_id=owner.tenant_id, actor_user_id=owner.id,
+                     target_type="user", target_id=str(member.id), metadata={"role": member.role})
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -196,7 +229,7 @@ def new_payment(
     _rate_limit: None = Depends(rate_limit_user("payment_create")),
 ):
     try:
-        payment, replayed = create_payment(db, payload, idempotency_key, user.tenant_id)
+        payment, replayed = create_payment(db, payload, idempotency_key, user.tenant_id, user.id)
         return {**payment_json(payment), "idempotent_replay": replayed}
     except IdempotencyConflictError as exc:
         raise HTTPException(409, detail=str(exc)) from exc
@@ -238,13 +271,107 @@ def refund(
     if payment is None:
         raise HTTPException(404, detail="Payment not found")
     try:
-        return payment_json(refund_payment(db, payment, owner.tenant_id))
+        return payment_json(refund_payment(db, payment, owner.tenant_id, owner.id))
     except ValueError as exc:
+        record_rejection(
+            db, throttle_identity=f"user:{owner.id}", action="payment.refund", outcome="failed",
+            tenant_id=owner.tenant_id, actor_user_id=owner.id, target_type="payment", target_id=payment_id,
+            metadata={"reason": "not_refundable"})
         raise HTTPException(409, detail=str(exc)) from exc
     except SQLAlchemyError as exc:
         db.rollback()
         logger.exception("Database error while refunding payment %s", payment_id)
         raise HTTPException(500, detail="Refund could not be processed.") from exc
+
+
+def _audit_filters(owner: User, action, target_type, target_id, outcome, since, until):
+    query = select(AuditEvent).where(AuditEvent.tenant_id == owner.tenant_id)
+    for column, value in ((AuditEvent.action, action), (AuditEvent.target_type, target_type),
+                          (AuditEvent.target_id, target_id), (AuditEvent.outcome, outcome)):
+        if value is not None:
+            query = query.where(column == value)
+    if since is not None:
+        query = query.where(AuditEvent.created_at >= _as_utc(since))
+    if until is not None:
+        query = query.where(AuditEvent.created_at < _as_utc(until))
+    return query
+
+
+def _as_utc(value: datetime):
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+@app.get("/api/audit-events")
+def list_audit_events(
+    limit: int = Query(default=50, ge=1, le=200),
+    before_id: int | None = Query(default=None, ge=1),
+    action: str | None = Query(default=None, max_length=64),
+    target_type: str | None = Query(default=None, max_length=32),
+    target_id: str | None = Query(default=None, max_length=64),
+    outcome: Literal["success", "denied", "failed"] | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    owner: User = Depends(require_owner),
+    db: Session = Depends(get_db),
+    _rate_limit: None = Depends(rate_limit_user("read")),
+):
+    query = _audit_filters(owner, action, target_type, target_id, outcome, since, until)
+    if before_id is not None:
+        query = query.where(AuditEvent.id < before_id)
+    rows = db.scalars(query.order_by(AuditEvent.id.desc()).limit(limit + 1)).all()
+    page = rows[:limit]
+    return {"items": [audit_json(row) for row in page],
+            "next_before_id": page[-1].id if len(rows) > limit else None}
+
+
+@app.get("/api/audit-events/export")
+def export_audit_events(
+    format: Literal["csv", "ndjson"] = "ndjson",
+    action: str | None = Query(default=None, max_length=64),
+    target_type: str | None = Query(default=None, max_length=32),
+    target_id: str | None = Query(default=None, max_length=64),
+    outcome: Literal["success", "denied", "failed"] | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    owner: User = Depends(require_owner),
+    db: Session = Depends(get_db),
+    _rate_limit: None = Depends(rate_limit_user("audit_export")),
+):
+    query = _audit_filters(owner, action, target_type, target_id, outcome, since, until)
+    rows = db.scalars(query.order_by(AuditEvent.id.desc()).limit(AUDIT_EXPORT_MAX_ROWS + 1)).all()
+    truncated = len(rows) > AUDIT_EXPORT_MAX_ROWS
+    items = [audit_json(row) for row in rows[:AUDIT_EXPORT_MAX_ROWS]]
+    record_event(db, action="audit.export", tenant_id=owner.tenant_id, actor_user_id=owner.id,
+                 metadata={"format": format, "rows": len(items), "truncated": truncated})
+    db.commit()
+    if format == "ndjson":
+        body = "".join(json.dumps(item) + "\n" for item in items)
+        media_type = "application/x-ndjson"
+    else:
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        writer.writerow(AUDIT_EXPORT_COLUMNS)
+        for item in items:
+            writer.writerow([_csv_safe(json.dumps(item[c]) if c == "metadata" else item[c])
+                             for c in AUDIT_EXPORT_COLUMNS])
+        body, media_type = buffer.getvalue(), "text/csv"
+    return PlainTextResponse(body, media_type=media_type, headers={
+        "Content-Disposition": f'attachment; filename="audit-events.{format}"',
+        "X-Export-Truncated": str(truncated).lower()})
+
+
+def _csv_safe(value):
+    """Neutralize spreadsheet formula injection in exported cells."""
+    return f"'{value}" if isinstance(value, str) and value[:1] in ("=", "+", "-", "@") else value
+
+
+def audit_json(event: AuditEvent):
+    return {
+        "id": event.id, "created_at": event.created_at.isoformat(), "tenant_id": event.tenant_id,
+        "actor_user_id": event.actor_user_id, "action": event.action, "target_type": event.target_type,
+        "target_id": event.target_id, "outcome": event.outcome, "request_id": event.request_id,
+        "metadata": event.details,
+    }
 
 
 def user_json(user: User, db: Session | None = None):

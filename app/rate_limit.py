@@ -53,6 +53,8 @@ POLICIES: dict[str, tuple[int, int]] = {
     "payment_create": _policy("payment_create", 20, 60),
     "refund": _policy("refund", 5, 60),
     "read": _policy("read", 120, 60),
+    "audit_export": _policy("audit_export", 5, 3600),
+    "audit_rejection": _policy("audit_rejection", 30, 900),
 }
 
 
