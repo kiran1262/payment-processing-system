@@ -120,6 +120,8 @@ macOS/Linux (with the virtual environment activated):
 
     python -m pytest -v
 
+Concurrency and failure-injection tests (real threads, one connection each, file-backed SQLite always and PostgreSQL when `TEST_POSTGRES_URL` is set) carry the `concurrency` marker. Quick run is the default (`CONCURRENCY_REPEAT=3`); full run: `CONCURRENCY_REPEAT=25 python -m pytest -m concurrency`; skip them with `-m "not concurrency"`. See `docs/phase-6/`.
+
 The migration tests cover a fresh database upgrade, schema drift against ORM metadata, and baselining an existing demo schema while preserving its payment row.
 
 ## API rate limits
@@ -273,7 +275,10 @@ Do not make the demo publicly accessible until the above controls are implemente
     │       └── VERCEL_SUPABASE.md
     ├── tests/
     │   ├── conftest.py
+    │   ├── concurrency_harness.py
     │   ├── test_auth_tenants.py
+    │   ├── test_concurrency.py
+    │   ├── test_failure_injection.py
     │   ├── test_migrations.py
     │   ├── test_payments.py
     │   ├── test_provider.py
