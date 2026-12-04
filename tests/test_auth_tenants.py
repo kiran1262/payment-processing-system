@@ -117,7 +117,7 @@ def test_readiness_returns_generic_503_when_database_is_unavailable(client):
         app.dependency_overrides[get_db] = previous_override
 
 def test_frontend_reuses_idempotency_key_for_same_retry_payload():
-    source = (Path(__file__).resolve().parents[1] / "frontend" / "app.js").read_text()
+    source = (Path(__file__).resolve().parents[1] / "frontend" / "app.js").read_text(encoding="utf-8")
     assert 'sessionStorage.getItem("pending_payment_key")' in source
     assert 'sessionStorage.setItem("pending_payment_key",key)' in source
     assert "previousFingerprint!==requestFingerprint" in source
@@ -142,7 +142,7 @@ def test_expired_bearer_session_is_rejected(client):
     assert client.get("/api/auth/me").status_code == 401
 
 def test_frontend_avoids_unsubstantiated_security_claims():
-    source = (Path(__file__).resolve().parents[1] / "frontend" / "index.html").read_text()
+    source = (Path(__file__).resolve().parents[1] / "frontend" / "index.html").read_text(encoding="utf-8")
     lowered = source.lower()
     assert "move money with confidence" not in lowered
     assert "secure payment" not in lowered
@@ -212,8 +212,8 @@ def test_legacy_workspace_owner_bootstrap_is_local_and_one_time():
 
 def test_frontend_refund_action_is_owner_only_and_sidebar_uses_profile_data():
     root = Path(__file__).resolve().parents[1]
-    js = (root / "frontend" / "app.js").read_text()
-    html = (root / "frontend" / "index.html").read_text()
+    js = (root / "frontend" / "app.js").read_text(encoding="utf-8")
+    html = (root / "frontend" / "index.html").read_text(encoding="utf-8")
     assert 'currentUser?.role==="owner" && p.status==="succeeded"' in js
     assert 'el("workspaceName").textContent = workspaceName' in js
     assert 'el("profileName").textContent = user.full_name' in js

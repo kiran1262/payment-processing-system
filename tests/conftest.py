@@ -31,3 +31,11 @@ def client():
     app.dependency_overrides.clear()
     Base.metadata.drop_all(bind=engine)
     engine.dispose()
+
+
+@pytest.fixture(scope="module", params=["sqlite", "postgres"])
+def env(request, tmp_path_factory):
+    from tests.concurrency_harness import build_env
+    environment, close = build_env(request.param, tmp_path_factory.mktemp("concurrency"))
+    yield environment
+    close()
