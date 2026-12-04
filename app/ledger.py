@@ -8,7 +8,7 @@ from sqlalchemy import and_, case, exists, func, literal, or_, select
 from sqlalchemy.orm import Session
 
 from .models import JournalEntry, JournalLine, LedgerAccount, Payment, ProviderEvent
-from .provider import EVENT_STATUS
+from .provider import EVENT_STATUS, REFUNDED
 
 GATEWAY_CLEARING = "gateway_clearing"
 CUSTOMER_PAYMENTS = "customer_payments"
@@ -16,6 +16,7 @@ LEDGER_CURRENCIES = ("INR",)
 SOURCE_PAYMENT = "payment"
 CAPTURE, REFUND = "capture", "refund"
 RECONCILIATION_MAX_MISMATCHES = 200
+EVENT_RANK_STRIDE = 1 << 32  # keeps a provider event row id below it, so rank and id share one integer
 
 
 class LedgerError(RuntimeError):
@@ -188,10 +189,12 @@ def reconcile(db: Session, tenant_id: int) -> dict:
     if ledger_net != payments_net:
         mismatches.append({"kind": "balance_drift", "ledger_net_paise": ledger_net, "payments_net_paise": payments_net})
 
-    # Provider comparison uses our stored, verified events only (never a live provider call): the newest
-    # processed event per provider payment is "what the provider said".
+    # Provider comparison uses our stored, verified events only (never a live provider call): the furthest
+    # processed event per provider payment is "what the provider said". A refund outranks everything, then the
+    # newest row; row order alone is receipt order, and concurrent events may be processed out of that order.
     latest = (select(ProviderEvent.provider.label("provider"), ProviderEvent.payment_ref.label("ref"),
-                     func.max(ProviderEvent.id).label("event_id"))
+                     func.max(case((ProviderEvent.event_type == REFUNDED, EVENT_RANK_STRIDE), else_=0)
+                              + ProviderEvent.id).label("event_key"))
               .where(ProviderEvent.tenant_id == tenant_id, ProviderEvent.status == "processed",
                      ProviderEvent.payment_ref.is_not(None))
               .group_by(ProviderEvent.provider, ProviderEvent.payment_ref).subquery())
@@ -202,17 +205,17 @@ def reconcile(db: Session, tenant_id: int) -> dict:
                          .select_from(Payment)
                          .outerjoin(latest, and_(latest.c.provider == Payment.provider,
                                                  latest.c.ref == Payment.provider_payment_ref))
-                         .outerjoin(ProviderEvent, ProviderEvent.id == latest.c.event_id)
+                         .outerjoin(ProviderEvent, ProviderEvent.id == latest.c.event_key % EVENT_RANK_STRIDE)
                          .where(Payment.tenant_id == tenant_id, Payment.provider.is_not(None)))
     provider_status = case(*[(ProviderEvent.event_type == event, status) for event, status in EVENT_STATUS.items()])
     add("provider_missing", db.execute(provider_payments.where(
-        latest.c.event_id.is_(None), Payment.status != "pending").order_by(Payment.id).limit(cap)).all(),
+        latest.c.event_key.is_(None), Payment.status != "pending").order_by(Payment.id).limit(cap)).all(),
         payment_id="payment_id", status="status")
     add("provider_status_mismatch", db.execute(provider_payments.where(
-        latest.c.event_id.is_not(None), provider_status != Payment.status).order_by(Payment.id).limit(cap)).all(),
+        latest.c.event_key.is_not(None), provider_status != Payment.status).order_by(Payment.id).limit(cap)).all(),
         payment_id="payment_id", status="status")
     add("provider_amount_mismatch", db.execute(provider_payments.where(
-        latest.c.event_id.is_not(None),
+        latest.c.event_key.is_not(None),
         or_(ProviderEvent.amount_paise != Payment.amount_paise, ProviderEvent.currency != Payment.currency))
         .order_by(Payment.id).limit(cap)).all(),
         payment_id="payment_id", amount_paise="amount_paise", provider_paise="provider_paise")
