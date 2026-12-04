@@ -46,14 +46,15 @@ def create_payment(db: Session, payload, idempotency_key: str | None, tenant_id:
         payment.provider_payment_ref = provider.create_payment_intent(
             amount_paise=amount_paise, currency=payment.currency, idempotency_key=payment_id)
     db.add(payment)
-    if payment.status == "succeeded":
-        post_capture(db, payment)
-    record_event(db, action="payment.create", tenant_id=tenant_id, actor_user_id=actor_user_id,
-                 target_type="payment", target_id=payment.payment_id,
-                 metadata={"amount_paise": amount_paise, "currency": payment.currency,
-                           "method": payment.method, "status": payment.status,
-                           **({"provider": provider.name} if provider else {})})
     try:
+        # The unique key can be violated at the first flush (inside post_capture), not only at commit.
+        if payment.status == "succeeded":
+            post_capture(db, payment)
+        record_event(db, action="payment.create", tenant_id=tenant_id, actor_user_id=actor_user_id,
+                     target_type="payment", target_id=payment.payment_id,
+                     metadata={"amount_paise": amount_paise, "currency": payment.currency,
+                               "method": payment.method, "status": payment.status,
+                               **({"provider": provider.name} if provider else {})})
         db.commit()
     except IntegrityError:
         db.rollback()
