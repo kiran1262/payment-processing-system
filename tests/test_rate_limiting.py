@@ -213,7 +213,7 @@ def test_account_bucket_digest_does_not_contain_email():
 def test_frontend_displays_retry_after_for_rate_limit_responses():
     from pathlib import Path
 
-    source = (Path(__file__).resolve().parents[1] / "frontend" / "app.js").read_text()
+    source = (Path(__file__).resolve().parents[1] / "frontend" / "app.js").read_text(encoding="utf-8")
     assert 'response.headers.get("Retry-After")' in source
     assert "Please retry in" in source
 
@@ -540,5 +540,5 @@ def test_vercel_config_includes_frontend_files_in_function_bundle():
     import json
     from pathlib import Path
 
-    config = json.loads((Path(__file__).resolve().parents[1] / "vercel.json").read_text())
+    config = json.loads((Path(__file__).resolve().parents[1] / "vercel.json").read_text(encoding="utf-8"))
     assert config["functions"]["main.py"]["includeFiles"] == "frontend/**"
