@@ -443,7 +443,7 @@ The CI run associated with the reviewed PR #3 commit reported **17 tests passed*
 | Tenant isolation | Implemented in PR #4 | Tenant ownership is derived from the authenticated user; payment reads, writes, dashboard aggregates, and idempotency are tenant-scoped |
 | Rate limiting | Not implemented | Publicly reachable endpoints could be abused |
 | Audit trail | Implemented in Phase 3 | Append-only, same-transaction audit events with owner-only read/export; see docs/phase-3/PHASE_3_AUDIT_LOGGING.md for what is enforced versus recommended |
-| Accounting ledger | Not implemented | A payment status row is not a full accounting system |
+| Accounting ledger | Implemented in Phase 4 (simulation-grade) | Append-only double-entry entries posted with each successful payment and refund, plus a reconciliation report; not a certified accounting system, no fees/settlement/provider reports; see docs/phase-4/PHASE_4_LEDGER_RECONCILIATION.md |
 | Webhook verification | Not implemented | There are no provider callbacks or signature checks |
 | Production database testing | Not implemented | Current tests use SQLite, not PostgreSQL |
 | Monitoring and deployment controls | Incomplete | Production operations need alerting, secrets, backups, TLS, and recovery procedures |
@@ -468,7 +468,7 @@ The project has progressed beyond PR #3:
 2. **Phase 1 — Authentication, authorization, and tenant isolation:** implemented in PR #4; final review and browser-level verification remain before merge.
 3. **Phase 2 — Rate limiting:** not started; requires shared-store limits and 429/Retry-After behavior.
 4. **Phase 3 — Audit logging:** implemented (migration 0004); pending review. See docs/phase-3/PHASE_3_AUDIT_LOGGING.md.
-5. **Phase 4 — Ledger and reconciliation:** not started; requires immutable balanced double-entry postings and reconciliation.
+5. **Phase 4 — Ledger and reconciliation:** implemented (migration 0005); pending review. See docs/phase-4/PHASE_4_LEDGER_RECONCILIATION.md.
 6. **Phase 5 — Provider integration and webhook verification:** not started; depends on provider selection and official signature/replay rules.
 7. **Phase 6 — PostgreSQL concurrency and failure-injection tests:** not started; validate multi-worker behavior, concurrent refunds/idempotency, duplicate webhooks, and rollback behavior.
 

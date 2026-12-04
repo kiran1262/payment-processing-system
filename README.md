@@ -6,7 +6,7 @@ A full-stack educational payment-processing demo with a neon analytics dashboard
 
 This project is a **simulation**. It does not connect to a bank, card network, UPI provider, or Stripe and it never moves real money. Do not enter real card numbers, CVVs, UPI PINs, or banking credentials. A successful demo response is not a real payment authorization.
 
-The application is intended for local learning. It now includes basic application-level authentication, owner/member authorization, and tenant-scoped demo data, but it is **not production-ready**. Phase 2 adds shared database-backed rate limiting for registration, login, member creation, payment creation, refunds, and authenticated reads. Login uses three keyed-HMAC budgets (IP, IPv4 /24 or IPv6 /64 network prefix, and normalized account) to reduce password spraying while limiting NAT collateral. Large botnets spread across many networks still require MFA, adaptive risk signals, and bot controls. Phase 3 adds an append-only, transactionally consistent audit trail (see `docs/phase-3/PHASE_3_AUDIT_LOGGING.md` for what is and is not enforced). A production identity/session architecture, a ledger/reconciliation system, signed provider webhooks, and secrets-management integration remain outstanding. Browser bearer tokens are held in session storage for this demo and remain exposed to browser-side compromise such as XSS. Do not expose it to the public internet or use it to process real payments.
+The application is intended for local learning. It now includes basic application-level authentication, owner/member authorization, and tenant-scoped demo data, but it is **not production-ready**. Phase 2 adds shared database-backed rate limiting for registration, login, member creation, payment creation, refunds, and authenticated reads. Login uses three keyed-HMAC budgets (IP, IPv4 /24 or IPv6 /64 network prefix, and normalized account) to reduce password spraying while limiting NAT collateral. Large botnets spread across many networks still require MFA, adaptive risk signals, and bot controls. Phase 3 adds an append-only, transactionally consistent audit trail (see `docs/phase-3/PHASE_3_AUDIT_LOGGING.md` for what is and is not enforced). Phase 4 adds a simulation-grade double-entry ledger and reconciliation report over the simulated payments (see `docs/phase-4/PHASE_4_LEDGER_RECONCILIATION.md`). A production identity/session architecture, provider-settlement reconciliation, signed provider webhooks, and secrets-management integration remain outstanding. Browser bearer tokens are held in session storage for this demo and remain exposed to browser-side compromise such as XSS. Do not expose it to the public internet or use it to process real payments.
 
 ## Features
 
@@ -20,6 +20,7 @@ The application is intended for local learning. It now includes basic applicatio
 - One-time local admin bootstrap command for the migration-created legacy workspace
 - SQLite foreign-key enforcement on every application connection
 - Append-only audit events written in the same transaction as payment, refund, member, and session changes, plus denied/failed login and 401/403 events; request-ID middleware; owner-only paginated audit read and capped CSV/NDJSON export
+- Append-only double-entry ledger (accounts, journal entries, lines in integer paise) posted in the same transaction as each successful payment and refund, with a read-only reconciliation report and owner-only read endpoints (simulation-grade, not a certified accounting system; see `docs/phase-4/PHASE_4_LEDGER_RECONCILIATION.md`)
 - Shared database-backed fixed-window rate limits with action-specific policies and HTTP 429 / Retry-After responses
 - Tenant-isolated payment lists, details, refunds, dashboards, and idempotency keys
 - Idempotency-Key support with request-payload conflict detection and safe browser retries
@@ -157,6 +158,9 @@ Expired bucket cleanup is available as a bounded command: python -m app.maintena
 | POST | /api/payments | Authenticated, tenant-scoped simulated payment creation; user rate-limited |
 | GET | /api/payments/{payment_id} | Authenticated payment detail; cross-tenant records return 404; read rate-limited |
 | POST | /api/payments/{payment_id}/refund | Owner-only refund of a successful demo payment; user rate-limited |
+| GET | /api/ledger/accounts | Owner-only, tenant-scoped account debit/credit totals and balance (debit minus credit, paise) computed from entries |
+| GET | /api/ledger/entries | Owner-only journal entries with their lines; `limit` (1-200), `before_id` cursor, `source_id` filter |
+| GET | /api/ledger/reconciliation | Owner-only report comparing recomputed ledger balances with payment state (mismatch list capped at 200); rate-limited (10 per hour) and audited as `ledger.reconcile` |
 | GET | /api/audit-events | Owner-only, tenant-scoped audit events; `limit` (1-200), `before_id` cursor, filters `action`, `target_type`, `target_id`, `outcome`, `since`, `until`; read rate-limited |
 | GET | /api/audit-events/export | Owner-only NDJSON (default) or CSV export, same filters, hard cap of 5000 rows (`X-Export-Truncated` header); rate-limited and itself audited |
 
@@ -225,12 +229,14 @@ Do not make the demo publicly accessible until the above controls are implemente
     │       ├── 0001_initial_schema.py
     │       ├── 0002_tenants_auth_and_scoped_idempotency.py
     │       ├── 0003_rate_limit_buckets.py
-    │       └── 0004_audit_events.py
+    │       ├── 0004_audit_events.py
+    │       └── 0005_ledger.py
     ├── app/
     │   ├── __init__.py
     │   ├── audit.py
     │   ├── config.py
     │   ├── database.py
+    │   ├── ledger.py
     │   ├── main.py
     │   ├── proxy.py
     │   ├── rate_limit.py
