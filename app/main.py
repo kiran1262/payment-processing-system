@@ -3,13 +3,14 @@ import io
 import json
 import logging
 import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from hashlib import sha256
 from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select, text
@@ -25,12 +26,15 @@ from .database import get_db
 from .models import AuditEvent, AuthSession, Payment, Tenant, User
 from .schemas import LoginRequest, MemberCreate, PaymentCreate, RegisterRequest
 from .ledger import LedgerError, account_balances, list_entries, reconcile
-from .services import IdempotencyConflictError, create_payment, dashboard_stats, refund_payment
+from .services import IdempotencyConflictError, create_payment, dashboard_stats, refund_payment, request_provider_refund
+from .provider import PaymentProvider, WebhookRejected, get_provider, load_settings
+from .webhooks import ConcurrentUpdate, EventConflict, process_webhook
 from .rate_limit import enforce_rate_limit, login_network_identity, rate_limit_ip, rate_limit_user
 from .proxy import resolve_forwarded_client_ip, resolve_vercel_client_ip
 from .config import TRUSTED_PROXY_NETWORKS
 
 logger = logging.getLogger(__name__)
+load_settings()  # fail at startup, not on the first webhook, when the provider path is misconfigured
 AUDIT_EXPORT_MAX_ROWS = 5000
 AUDIT_EXPORT_COLUMNS = ("id", "created_at", "tenant_id", "actor_user_id", "action", "target_type",
                         "target_id", "outcome", "request_id", "metadata")
@@ -77,6 +81,31 @@ async def trusted_proxy_middleware(request, call_next):
         if resolved != peer.host:
             request.scope["client"] = (resolved, peer.port)
     return await call_next(request)
+
+
+def enabled_provider(provider_name: str) -> PaymentProvider:
+    """404 for a disabled or unknown provider, identical to a missing route."""
+    provider = get_provider(provider_name)
+    if provider is None:
+        raise HTTPException(404, "Not found")
+    return provider
+
+
+def configured_provider() -> PaymentProvider:
+    settings = load_settings()
+    return enabled_provider(settings.name if settings else "")
+
+
+async def read_limited_body(request: Request) -> bytes:
+    """Read the raw body (the signature covers its exact bytes), refusing anything over the size limit."""
+    limit = load_settings().max_body_bytes
+    chunks, size = [], 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > limit:
+            raise HTTPException(413, "Payload too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @app.get("/", include_in_schema=False)
@@ -229,8 +258,26 @@ def new_payment(
     db: Session = Depends(get_db),
     _rate_limit: None = Depends(rate_limit_user("payment_create")),
 ):
+    return _create_payment(db, payload, idempotency_key, user)
+
+
+@app.post("/api/provider-payments", status_code=201)
+def new_provider_payment(
+    payload: PaymentCreate,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", min_length=1, max_length=100),
+    provider: PaymentProvider = Depends(configured_provider),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    _rate_limit: None = Depends(rate_limit_user("payment_create")),
+):
+    """Additive provider path: the payment stays pending until a verified provider event settles it."""
+    return _create_payment(db, payload, idempotency_key, user, provider)
+
+
+def _create_payment(db: Session, payload: PaymentCreate, idempotency_key: str | None, user: User,
+                    provider: PaymentProvider | None = None):
     try:
-        payment, replayed = create_payment(db, payload, idempotency_key, user.tenant_id, user.id)
+        payment, replayed = create_payment(db, payload, idempotency_key, user.tenant_id, user.id, provider)
         return {**payment_json(payment), "idempotent_replay": replayed}
     except IdempotencyConflictError as exc:
         raise HTTPException(409, detail=str(exc)) from exc
@@ -271,6 +318,8 @@ def refund(
     ))
     if payment is None:
         raise HTTPException(404, detail="Payment not found")
+    if payment.provider is not None:
+        return _refund_through_provider(db, payment, owner)
     try:
         return payment_json(refund_payment(db, payment, owner.tenant_id, owner.id))
     except ValueError as exc:
@@ -283,6 +332,49 @@ def refund(
         db.rollback()
         logger.exception("Database error while refunding payment %s", payment_id)
         raise HTTPException(500, detail="Refund could not be processed.") from exc
+
+
+@app.post("/api/webhooks/{provider_name}")
+def provider_webhook(
+    request: Request,
+    provider: PaymentProvider = Depends(enabled_provider),
+    _rate_limit: None = Depends(rate_limit_ip("webhook_ingress")),
+    body: bytes = Depends(read_limited_body),
+    db: Session = Depends(get_db),
+):
+    """Provider callback: authenticated by the signature over the raw body, not by a user session."""
+    throttle = f"webhook:{request.client.host}"
+    audit = dict(throttle_identity=throttle, action="webhook.verify", tenant_id=None,
+                 target_type="provider", target_id=provider.name)
+    try:
+        event = provider.parse_webhook(body, request.headers.getlist(provider.signature_header), now=int(time.time()))
+        outcome = process_webhook(db, provider.name, event, sha256(body).hexdigest())
+    except WebhookRejected as exc:
+        record_rejection(db, outcome=exc.outcome, metadata={"reason": exc.reason}, **audit)
+        raise HTTPException(400, "Webhook rejected") from exc
+    except EventConflict as exc:
+        record_rejection(db, outcome="denied", metadata={"reason": "event_id_reuse"}, **audit)
+        raise HTTPException(409, "Webhook rejected") from exc
+    except (SQLAlchemyError, LedgerError, ConcurrentUpdate) as exc:
+        db.rollback()
+        logger.error("Webhook processing failed (%s)", type(exc).__name__)
+        raise HTTPException(500, "Webhook could not be processed.") from exc
+    return {"status": outcome}
+
+
+def _refund_through_provider(db: Session, payment: Payment, owner: User):
+    provider = get_provider(payment.provider)
+    if provider is None:
+        raise HTTPException(409, detail="The payment provider is not enabled")
+    try:
+        request_provider_refund(db, payment, provider, owner.tenant_id, owner.id)
+    except ValueError as exc:
+        record_rejection(
+            db, throttle_identity=f"user:{owner.id}", action="payment.refund", outcome="failed",
+            tenant_id=owner.tenant_id, actor_user_id=owner.id, target_type="payment", target_id=payment.payment_id,
+            metadata={"reason": "not_refundable"})
+        raise HTTPException(409, detail=str(exc)) from exc
+    return JSONResponse(payment_json(payment), status_code=202)
 
 
 @app.get("/api/ledger/accounts")
@@ -429,5 +521,6 @@ def payment_json(payment: Payment):
         "customer_email": payment.customer_email, "amount": payment.amount_paise / 100,
         "currency": payment.currency, "method": payment.method, "status": payment.status,
         "description": payment.description,
+        "provider": payment.provider, "provider_payment_ref": payment.provider_payment_ref,
         "created_at": payment.created_at.isoformat() if payment.created_at else None,
     }

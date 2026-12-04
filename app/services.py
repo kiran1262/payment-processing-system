@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from .audit import record_event
 from .ledger import post_capture, post_refund
 from .models import Payment
+from .provider import PaymentProvider
 
 logger = logging.getLogger(__name__)
 PAYMENT_METHODS = ("Card", "UPI", "Wallet", "Net Banking")
@@ -22,7 +23,8 @@ def _matches_request(payment: Payment, payload) -> bool:
             and payment.method == payload.method
             and payment.description == payload.description)
 
-def create_payment(db: Session, payload, idempotency_key: str | None, tenant_id: int, actor_user_id: int):
+def create_payment(db: Session, payload, idempotency_key: str | None, tenant_id: int, actor_user_id: int,
+                   provider: PaymentProvider | None = None):
     if idempotency_key:
         existing = db.scalar(select(Payment).where(
             Payment.tenant_id == tenant_id, Payment.idempotency_key == idempotency_key))
@@ -31,19 +33,26 @@ def create_payment(db: Session, payload, idempotency_key: str | None, tenant_id:
                 raise IdempotencyConflictError("This Idempotency-Key was already used with a different request.")
             return existing, True
     amount_paise = int(payload.amount * 100)
+    payment_id = f"pay_{uuid4().hex[:14]}"
     payment = Payment(
-        tenant_id=tenant_id, payment_id=f"pay_{uuid4().hex[:14]}",
+        tenant_id=tenant_id, payment_id=payment_id,
         customer_name=payload.customer_name, customer_email=str(payload.customer_email),
         amount_paise=amount_paise, currency=payload.currency, method=payload.method,
         status="declined" if amount_paise % 100 == 99 else "succeeded",
         description=payload.description, idempotency_key=idempotency_key)
+    if provider is not None:
+        # Status stays pending until a verified provider event says otherwise; nothing is posted yet.
+        payment.status, payment.provider = "pending", provider.name
+        payment.provider_payment_ref = provider.create_payment_intent(
+            amount_paise=amount_paise, currency=payment.currency, idempotency_key=payment_id)
     db.add(payment)
     if payment.status == "succeeded":
         post_capture(db, payment)
     record_event(db, action="payment.create", tenant_id=tenant_id, actor_user_id=actor_user_id,
                  target_type="payment", target_id=payment.payment_id,
                  metadata={"amount_paise": amount_paise, "currency": payment.currency,
-                           "method": payment.method, "status": payment.status})
+                           "method": payment.method, "status": payment.status,
+                           **({"provider": provider.name} if provider else {})})
     try:
         db.commit()
     except IntegrityError:
@@ -76,6 +85,16 @@ def refund_payment(db: Session, payment: Payment, tenant_id: int, actor_user_id:
                  metadata={"amount_paise": payment.amount_paise, "currency": payment.currency})
     db.commit()
     db.refresh(payment)
+    return payment
+
+def request_provider_refund(db: Session, payment: Payment, provider: PaymentProvider, tenant_id: int, actor_user_id: int):
+    """Ask the provider to refund; status and ledger change only when the verified refund event arrives."""
+    if payment.status != "succeeded":
+        raise ValueError("Only successful payments can be refunded")
+    provider.refund(provider_ref=payment.provider_payment_ref, amount_paise=payment.amount_paise)
+    record_event(db, action="payment.refund_requested", tenant_id=tenant_id, actor_user_id=actor_user_id,
+                 target_type="payment", target_id=payment.payment_id, metadata={"provider": payment.provider})
+    db.commit()
     return payment
 
 def dashboard_stats(db: Session, tenant_id: int):

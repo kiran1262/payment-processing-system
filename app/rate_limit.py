@@ -56,6 +56,8 @@ POLICIES: dict[str, tuple[int, int]] = {
     "audit_export": _policy("audit_export", 5, 3600),
     "ledger_reconcile": _policy("ledger_reconcile", 10, 3600),
     "audit_rejection": _policy("audit_rejection", 30, 900),
+    # Provider callbacks come from shared provider IPs, so this budget is generous and separate from user limits.
+    "webhook_ingress": _policy("webhook_ingress", 300, 60),
 }
 
 

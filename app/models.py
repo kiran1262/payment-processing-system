@@ -34,7 +34,10 @@ class AuthSession(Base):
 
 class Payment(Base):
     __tablename__ = "payments"
-    __table_args__ = (UniqueConstraint("tenant_id", "idempotency_key", name="uq_payments_tenant_idempotency"),)
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "idempotency_key", name="uq_payments_tenant_idempotency"),
+        Index("uq_payments_provider_ref", "provider", "provider_payment_ref", unique=True),
+    )
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id", ondelete="RESTRICT"), nullable=False, index=True)
     payment_id: Mapped[str] = mapped_column(String(40), unique=True, index=True)
@@ -48,6 +51,8 @@ class Payment(Base):
     idempotency_key: Mapped[str | None] = mapped_column(String(100), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     refunded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    provider: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    provider_payment_ref: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class RateLimitBucket(Base):
@@ -118,6 +123,32 @@ class JournalLine(Base):
     credit_paise: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
+class ProviderEvent(Base):
+    """One verified webhook delivery, stored before processing. Holds a payload hash, never the payload.
+
+    Identity columns are immutable and terminal rows (processed/ignored) are frozen by database triggers.
+    """
+    __tablename__ = "provider_events"
+    __table_args__ = (
+        UniqueConstraint("provider", "provider_event_id", name="uq_provider_events_provider_event_id"),
+        CheckConstraint("status IN ('received', 'processed', 'ignored', 'failed')", name="ck_provider_events_status"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    provider_event_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    payment_ref: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    amount_paise: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    currency: Mapped[str | None] = mapped_column(String(3), nullable=True)
+    tenant_id: Mapped[int | None] = mapped_column(ForeignKey("tenants.id", ondelete="RESTRICT"), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="received")
+    reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+@event.listens_for(ProviderEvent, "before_delete")
 @event.listens_for(AuditEvent, "before_update")
 @event.listens_for(AuditEvent, "before_delete")
 @event.listens_for(LedgerAccount, "before_update")
